@@ -218,9 +218,14 @@ public sealed class PveApiClient(
 			var interfaces = await GetAsync<List<PveLxcInterface>>(client, auth,
 				$"api2/json/nodes/{Uri.EscapeDataString(node.NodeName)}/lxc/{vmId}/interfaces", ct);
 
+			// "inet" holds only the interface's last address, which is a keepalived VIP on HA pairs.
+			// Read the full list instead: primary address first, host routes (/32) last.
 			var match = interfaces?
-				.Select(i => (i.HwAddr, Ip: StripMask(i.Inet)))
-				.FirstOrDefault(x => x.Ip is not null && SubnetFilter.IsInAny(subnets, x.Ip));
+				.SelectMany(ContainerAddresses)
+				.Where(x => x.Ip is not null && SubnetFilter.IsInAny(subnets, x.Ip))
+				.OrderBy(x => x.HostRoute)
+				.Select(x => ((string? HwAddr, string? Ip)?)(x.HwAddr, x.Ip))
+				.FirstOrDefault();
 
 			if (match?.Ip is null) return new GuestNetwork(null, null);
 
@@ -273,6 +278,16 @@ public sealed class PveApiClient(
 	}
 
 	/// <summary>Turns "10.0.10.5/24" into "10.0.10.5"; passes a bare address through unchanged.</summary>
+	private static IEnumerable<(string? HwAddr, string? Ip, bool HostRoute)> ContainerAddresses(PveLxcInterface iface)
+	{
+		if (iface.IpAddresses is not { Count: > 0 })
+			return [(iface.HwAddr, StripMask(iface.Inet), iface.Inet?.EndsWith("/32", StringComparison.Ordinal) ?? false)];
+
+		return iface.IpAddresses
+			.Where(a => string.Equals(a.IpAddressType, "inet", StringComparison.OrdinalIgnoreCase))
+			.Select(a => (iface.HwAddr, StripMask(a.IpAddress), a.Prefix == "32"));
+	}
+
 	private static string? StripMask(string? value)
 	{
 		if (string.IsNullOrWhiteSpace(value)) return null;
