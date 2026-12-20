@@ -43,9 +43,22 @@ internal sealed class PveLxcInterface
 {
 	[JsonPropertyName("name")] public string? Name { get; set; }
 
+	/// <summary>Last IPv4 address of the interface only: a floating VIP lands here. Fallback for old nodes.</summary>
 	[JsonPropertyName("inet")] public string? Inet { get; set; }
 
 	[JsonPropertyName("hwaddr")] public string? HwAddr { get; set; }
+
+	/// <summary>Every address of the interface, in the order the kernel lists them (primary first).</summary>
+	[JsonPropertyName("ip-addresses")] public List<PveLxcIpAddress>? IpAddresses { get; set; }
+}
+
+internal sealed class PveLxcIpAddress
+{
+	[JsonPropertyName("ip-address")] public string? IpAddress { get; set; }
+
+	[JsonPropertyName("ip-address-type")] public string? IpAddressType { get; set; }
+
+	[JsonPropertyName("prefix")] public string? Prefix { get; set; }
 }
 
 /// <summary>Payload of /nodes/{node}/qemu/{vmid}/agent/network-get-interfaces.</summary>

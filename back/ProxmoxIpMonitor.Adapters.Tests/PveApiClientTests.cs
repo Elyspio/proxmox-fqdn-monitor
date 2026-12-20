@@ -149,6 +149,59 @@ public class PveApiClientTests
 	}
 
 	[Fact]
+	public async Task ContainerHoldingAFloatingAddressKeepsItsOwnAddress()
+	{
+		// Keepalived appends the VIP last, and Proxmox reports that last address in "inet".
+		// Publishing it would point the node's own name at whichever peer holds the VIP.
+		var (client, _) = Build(path => path switch
+		{
+			var p when p.EndsWith("/network") => FakeHttpMessageHandler.Json(NodeNetwork),
+			var p when p.EndsWith("/qemu") => FakeHttpMessageHandler.Json("""{"data":[]}"""),
+			var p when p.EndsWith("/lxc") => FakeHttpMessageHandler.Json(
+				"""{"data":[{"vmid":103,"name":"ely-proxy-01","status":"running"}]}"""),
+			var p when p.Contains("/interfaces") => FakeHttpMessageHandler.Json(
+				"""
+				{"data":[
+				  {"name":"lo","inet":"127.0.0.1/8","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"inet","prefix":"8"}]},
+				  {"name":"eth0","hwaddr":"bc:24:11:6f:8c:73","inet":"10.0.0.20/32","ip-addresses":[
+				    {"ip-address":"10.0.0.20","ip-address-type":"inet","prefix":"32"},
+				    {"ip-address":"10.0.0.5","ip-address-type":"inet","prefix":"24"},
+				    {"ip-address":"fe80::be24:11ff:fe6f:8c73","ip-address-type":"inet6","prefix":"64"}]}]}
+				"""),
+			_ => FakeHttpMessageHandler.Json("""{"data":null}""")
+		});
+
+		var result = await client.CollectAsync(Node(), Subnets, Ct);
+
+		var container = result.Data!.Hosts.Where(host => host.Type == HostType.Container).ShouldHaveSingleItem();
+		container.Ip.ShouldBe("10.0.0.5");
+	}
+
+	[Fact]
+	public async Task ContainerVipInsideItsSubnetIsSkippedForTheFirstListedAddress()
+	{
+		// A VIP declared with the subnet prefix is indistinguishable by length: list order decides.
+		var (client, _) = Build(path => path switch
+		{
+			var p when p.EndsWith("/network") => FakeHttpMessageHandler.Json(NodeNetwork),
+			var p when p.EndsWith("/qemu") => FakeHttpMessageHandler.Json("""{"data":[]}"""),
+			var p when p.EndsWith("/lxc") => FakeHttpMessageHandler.Json(
+				"""{"data":[{"vmid":108,"name":"ely-edge-01","status":"running"}]}"""),
+			var p when p.Contains("/interfaces") => FakeHttpMessageHandler.Json(
+				"""
+				{"data":[{"name":"eth0","inet":"10.0.20.10/24","ip-addresses":[
+				  {"ip-address":"10.0.20.11","ip-address-type":"inet","prefix":"24"},
+				  {"ip-address":"10.0.20.10","ip-address-type":"inet","prefix":"24"}]}]}
+				"""),
+			_ => FakeHttpMessageHandler.Json("""{"data":null}""")
+		});
+
+		var result = await client.CollectAsync(Node(), Subnets, Ct);
+
+		result.Data!.Hosts.Where(host => host.Type == HostType.Container).ShouldHaveSingleItem().Ip.ShouldBe("10.0.20.11");
+	}
+
+	[Fact]
 	public async Task VmVlanIsReadFromTheNicConfigOfTheInterfaceCarryingTheAddress()
 	{
 		// Two NICs on different VLANs; only the one whose MAC matches the observed address decides.
