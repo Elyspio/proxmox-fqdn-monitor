@@ -55,7 +55,7 @@ public sealed class TechnitiumDnsProvider(
 				Unmanaged = plan.Unmanaged
 			};
 		}
-		catch (Exception e)
+		catch (Exception e) when (!ct.IsCancellationRequested)
 		{
 			logger.LogError(e, "Failed to inspect Technitium zone {Zone}", settings.Technitium.Zone);
 			return new DnsState { Enabled = true, Zone = settings.Technitium.Zone, Error = e.Message };
@@ -84,7 +84,7 @@ public sealed class TechnitiumDnsProvider(
 			apiToken = protector.Unprotect(config.ApiTokenProtected);
 			plan = await BuildPlanAsync(settings, desired, ct);
 		}
-		catch (Exception e)
+		catch (Exception e) when (!ct.IsCancellationRequested)
 		{
 			logger.LogError(e, "Failed to prepare Technitium reconciliation for zone {Zone}", config.Zone);
 			return Build(startedAt, stopwatch, dryRun, outcomes, [e.Message]);
@@ -95,6 +95,8 @@ public sealed class TechnitiumDnsProvider(
 
 		var api = new TechnitiumApi(httpClientFactory.CreateClient(nameof(TechnitiumDnsProvider)), logger);
 
+		// A cancelled pass must throw, not go on to the next record: the caller cancels when another
+		// instance may have taken the zone over.
 		foreach (var record in plan.ToWrite)
 		{
 			if (dryRun)
@@ -109,7 +111,7 @@ public sealed class TechnitiumDnsProvider(
 				outcomes.Add(new DnsRecordOutcome { Domain = record.Domain, Ip = record.Ip, Action = DnsRecordAction.Written });
 				logger.LogDebug("Upserted A record {Domain} -> {Ip}", record.Domain, record.Ip);
 			}
-			catch (Exception e)
+			catch (Exception e) when (!ct.IsCancellationRequested)
 			{
 				outcomes.Add(new DnsRecordOutcome { Domain = record.Domain, Ip = record.Ip, Action = DnsRecordAction.Failed, Error = e.Message });
 				errors.Add($"{record.Domain}: {e.Message}");
@@ -132,7 +134,7 @@ public sealed class TechnitiumDnsProvider(
 					outcomes.Add(new DnsRecordOutcome { Domain = orphan.Domain, Ip = orphan.Ip, Action = DnsRecordAction.Deleted });
 					logger.LogInformation("Deleted orphan A record {Domain} -> {Ip}", orphan.Domain, orphan.Ip);
 				}
-				catch (Exception e)
+				catch (Exception e) when (!ct.IsCancellationRequested)
 				{
 					outcomes.Add(new DnsRecordOutcome { Domain = orphan.Domain, Ip = orphan.Ip, Action = DnsRecordAction.Failed, Error = e.Message });
 					errors.Add($"{orphan.Domain}: {e.Message}");

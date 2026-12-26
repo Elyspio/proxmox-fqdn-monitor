@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using MongoDB.Driver;
 using ProxmoxIpMonitor.Abstractions.Interfaces;
+using ProxmoxIpMonitor.Adapters.MongoDB.Coordination;
 using ProxmoxIpMonitor.Adapters.MongoDB.Mongo;
 using ProxmoxIpMonitor.Adapters.MongoDB.Protection;
 using ProxmoxIpMonitor.Adapters.MongoDB.Repositories;
@@ -40,6 +41,8 @@ public static class DbModule
 		services.AddSingleton<IIpEventRepository, IpEventRepository>();
 		services.AddSingleton<ICollectionRunRepository, CollectionRunRepository>();
 		services.AddSingleton<IDnsPushRepository, DnsPushRepository>();
+
+		services.AddSingleton<IDistributedLock, MongoDistributedLock>();
 
 		services.AddHostedService<MongoIndexInitializer>();
 

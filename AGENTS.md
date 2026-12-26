@@ -17,7 +17,7 @@ back/
   ProxmoxIpMonitor.Core/             Collector, SnapshotDiffer, DesiredRecordBuilder.
   ProxmoxIpMonitor.Adapters.Proxmox/ Only project that knows /api2/json and PVEAPIToken.
   ProxmoxIpMonitor.Adapters.Dns/     Technitium provider and its transport.
-  ProxmoxIpMonitor.Adapters.MongoDB/ Repositories, TTL indexes, Data Protection.
+  ProxmoxIpMonitor.Adapters.MongoDB/ Repositories, TTL indexes, leases, Data Protection.
   ProxmoxIpMonitor.Web/              API, auth, composition root, static SPA hosting.
   ProxmoxIpMonitor.AppHost/          Aspire: MongoDB, Keycloak, API, Vite.
 front/
@@ -53,8 +53,11 @@ These are the properties the design rests on. Changing them is a product decisio
   them would turn a transient API outage into a mass DNS deletion.
 - A host that stops reporting keeps its stored address until retention expires, so a rebooting
   guest does not lose its record.
-- `Collector` is a singleton and serialises every entry point on one semaphore. Do not add a second
-  path that writes the snapshot or the zone.
+- Several instances run at once. `Collector` serialises every entry point on one lease shared through
+  MongoDB (`LockNames.Collection`), and only the holder of `LockNames.CollectionLeader` runs the timer.
+  Do not add a second path that writes the snapshot or the zone.
+- A lost lease cancels the token given to the cycle. Pass that token to every write, never swallow its
+  cancellation, and call `ConfirmAsync` before a new batch of writes.
 - Reading a VM's addresses needs `VM.Monitor`, not just `VM.Audit`.
 
 ### Layering
@@ -117,6 +120,8 @@ pnpm build
   the generated payloads precisely — that comments are present and `expiryTtl` is not.
 - No test may require a real Proxmox node or DNS server. Drive the adapters through
   `FakeHttpMessageHandler`.
+- Lease, timer or multi-instance changes: extend `MultiInstanceTests` and `MongoDistributedLockTests`.
+  They run against a real MongoDB through Testcontainers, so Docker must be running.
 - Frontend runtime config changes: extend `front/src/config/runtime.test.ts`.
 
 ## Code style
@@ -134,5 +139,4 @@ pnpm build
 ## Deployment cautions
 
 `deploy/build/build.ps1` builds, pushes to an external registry and deploys an external Helm chart.
-Run it only when explicitly asked to publish. Run a single replica: the collector and DNS writer are
-singletons.
+Run it only when explicitly asked to publish.

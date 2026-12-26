@@ -21,6 +21,9 @@ public static class HostingModule
 
 		builder.Services.AddServiceDiscovery();
 
+		// The default of 30 s is the whole Kubernetes grace period. The telemetry flush comes on top of it.
+		builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(10));
+
 		builder.Services.ConfigureHttpClientDefaults(http =>
 		{
 			http.AddStandardResilienceHandler();
