@@ -121,8 +121,16 @@ Builds the single-container image (frontend into `wwwroot`, API on port 4000), p
 deploys the Helm chart from `infrastructure-elylan`. Pass `-ChartPath` if the infrastructure
 repository sits elsewhere, or `-SkipDeploy` to only publish the image.
 
-Run a single replica with the `Recreate` strategy. The collector and the DNS writer are singletons;
-two replicas would issue overlapping writes to the same zone.
+Several replicas can run side by side, without sticky sessions. Every replica serves the API; a lease
+in the MongoDB `locks` collection keeps a single one collecting and writing to the zone at a time:
+
+- `leader:collection` is held by the replica whose timer drives the cycles;
+- `collection` is held during one cycle or DNS push, manual triggers included.
+
+A replica that stops releases its leases at once. One that dies is replaced when they expire, after
+30 seconds. Versions older than these leases ignore them: stop such a version before starting this one.
+
+Probes: `/health` for readiness, `/alive` for liveness. Neither depends on MongoDB.
 
 ## Project structure
 

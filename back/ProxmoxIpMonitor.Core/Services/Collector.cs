@@ -8,9 +8,9 @@ namespace ProxmoxIpMonitor.Core.Services;
 
 /// <summary>
 ///     Polls every enabled node, merges the result into the stored snapshot, and reconciles DNS.
-///     A single semaphore serialises every entry point. Two concurrent cycles would race on the
-///     snapshot and, worse, issue overlapping writes to the same DNS zone — so a manual trigger
-///     waits for the scheduled cycle rather than running beside it.
+///     One lease shared by every instance serialises every entry point. Two concurrent cycles would
+///     race on the snapshot and, worse, issue overlapping writes to the same DNS zone — so a manual
+///     trigger waits for the scheduled cycle rather than running beside it, whichever instance runs it.
 /// </summary>
 public sealed class Collector(
 	INodeRepository nodes,
@@ -21,26 +21,20 @@ public sealed class Collector(
 	ISettingsRepository settingsRepository,
 	IPveClient pveClient,
 	IEnumerable<IDnsProvider> dnsProviders,
+	IDistributedLock locks,
 	ILogger<Collector> logger) : ICollector
 {
-	private readonly SemaphoreSlim _gate = new(1, 1);
-
 	/// <inheritdoc />
 	public async Task<IReadOnlyList<CollectionRun>> CollectNowAsync(CancellationToken ct = default)
 	{
 		using var trace = logger.Trace();
 
-		await _gate.WaitAsync(ct);
-		try
+		return await RunExclusiveAsync(async (lease, held) =>
 		{
-			var runs = await CollectCoreAsync(ct);
-			await ReconcileCoreAsync(ct);
+			var runs = await CollectCoreAsync(lease, held);
+			await ReconcileCoreAsync(lease, held);
 			return runs;
-		}
-		finally
-		{
-			_gate.Release();
-		}
+		}, ct);
 	}
 
 	/// <inheritdoc />
@@ -48,15 +42,7 @@ public sealed class Collector(
 	{
 		using var trace = logger.Trace();
 
-		await _gate.WaitAsync(ct);
-		try
-		{
-			return await ReconcileCoreAsync(ct);
-		}
-		finally
-		{
-			_gate.Release();
-		}
+		return await RunExclusiveAsync(ReconcileCoreAsync, ct);
 	}
 
 	/// <inheritdoc />
@@ -76,7 +62,20 @@ public sealed class Collector(
 		return states;
 	}
 
-	private async Task<IReadOnlyList<CollectionRun>> CollectCoreAsync(CancellationToken ct)
+	/// <summary>
+	///     Runs <paramref name="work" /> while holding the collection lease. The token it receives also
+	///     fires when the lease is lost: from then on another instance may be writing, so this one stops.
+	/// </summary>
+	private async Task<T> RunExclusiveAsync<T>(Func<IDistributedLease, CancellationToken, Task<T>> work, CancellationToken ct)
+	{
+		await using var lease = await locks.TryAcquireAsync(LockNames.Collection, Timeout.InfiniteTimeSpan, ct)
+		                        ?? throw new InvalidOperationException("The collection lock could not be acquired.");
+		using var held = CancellationTokenSource.CreateLinkedTokenSource(ct, lease.Lost);
+
+		return await work(lease, held.Token);
+	}
+
+	private async Task<IReadOnlyList<CollectionRun>> CollectCoreAsync(IDistributedLease lease, CancellationToken ct)
 	{
 		var settings = await settingsRepository.GetAsync(ct);
 		var allNodes = await nodes.GetAllAsync(ct);
@@ -91,6 +90,9 @@ public sealed class Collector(
 		// Nodes are polled in parallel and their failures are independent: one unreachable
 		// hypervisor must not stop the other from refreshing.
 		var results = await Task.WhenAll(enabled.Select(node => PollAsync(node, settings, ct)));
+
+		// Polling is the long part of the cycle: make sure it is still ours before storing the result.
+		await lease.ConfirmAsync(ct);
 
 		var runs = results.Select(result => result.Run).ToArray();
 		var discovered = results
@@ -178,7 +180,7 @@ public sealed class Collector(
 		});
 	}
 
-	private async Task<IReadOnlyList<DnsPush>> ReconcileCoreAsync(CancellationToken ct)
+	private async Task<IReadOnlyList<DnsPush>> ReconcileCoreAsync(IDistributedLease lease, CancellationToken ct)
 	{
 		var settings = await settingsRepository.GetAsync(ct);
 		var snapshot = await hosts.GetAllAsync(ct);
@@ -189,6 +191,8 @@ public sealed class Collector(
 		foreach (var provider in dnsProviders)
 		{
 			if (!provider.IsEnabled(settings)) continue;
+
+			await lease.ConfirmAsync(ct);
 
 			// When reconciliation is off the pass still runs, but as a dry run: the operator gets
 			// the diff in the UI without the zone being touched. That is the intended first run.
