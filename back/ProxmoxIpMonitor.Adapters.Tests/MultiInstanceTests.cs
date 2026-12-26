@@ -12,6 +12,7 @@ using ProxmoxIpMonitor.Adapters.MongoDB.Coordination;
 using ProxmoxIpMonitor.Adapters.MongoDB.Injections;
 using ProxmoxIpMonitor.Adapters.MongoDB.Mongo;
 using ProxmoxIpMonitor.Adapters.MongoDB.Protection;
+using ProxmoxIpMonitor.Adapters.MongoDB.Repositories;
 using ProxmoxIpMonitor.Core.Injections;
 using ProxmoxIpMonitor.Core.Services;
 using Shouldly;
@@ -232,9 +233,66 @@ public sealed class MultiInstanceTests(MongoFixture mongo) : IClassFixture<Mongo
 		}
 	}
 
-	private Instance Start(string name, TimeSpan? ttl = null, TimeSpan? renew = null, bool protectSecrets = false)
+	[Fact]
+	public async Task ACycleInterruptedBeforeItsHistoryIsStoredLosesNoAddressChange()
 	{
-		var instance = new Instance(name, _connectionString, _log, _zone, ttl, renew, protectSecrets);
+		var failing = true;
+		var a = Start("a", configure: services => services.AddSingleton<IIpEventRepository>(sp =>
+			new InterruptedEvents(ActivatorUtilities.CreateInstance<IpEventRepository>(sp), () => failing)));
+
+		await Should.ThrowAsync<OperationCanceledException>(() => a.Collector.CollectNowAsync(Ct));
+		failing = false;
+		await a.Collector.CollectNowAsync(Ct);
+
+		(await a.Get<IIpEventRepository>().QueryAsync(new IpEventQuery(), Ct)).Total.ShouldBe(3);
+	}
+
+	[Fact]
+	public async Task ReadsSurviveAPrimaryThatVanishedWithoutClosingItsConnections()
+	{
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		// A short value keeps the test fast, and shows that the connection string has the last word.
+		var hosts = Start("a", connectionString: $"{connectionString}&socketTimeoutMS=500").Get<IHostRepository>();
+		(await hosts.GetAllAsync(Ct)).ShouldBeEmpty();
+
+		proxy.FreezeOpenConnections();
+
+		(await hosts.GetAllAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct)).ShouldBeEmpty();
+	}
+
+	[Fact]
+	public async Task AWriteRetriedAfterALostReplyIsAppliedOnce()
+	{
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var a = Start("a", connectionString: $"{connectionString}&socketTimeoutMS=500");
+		proxy.LoseTheNextReplyTo("insert");
+
+		await a.Get<IIpEventRepository>().AppendManyAsync(
+			[
+				new IpEvent { HostKey = "k", Hostname = "h", Type = HostType.Vm, NodeName = "pve", Kind = IpEventKind.Appeared, CurrentIp = "10.0.0.1", At = DateTime.UtcNow },
+				new IpEvent { HostKey = "k", Hostname = "h", Type = HostType.Vm, NodeName = "pve", Kind = IpEventKind.Changed, CurrentIp = "10.0.0.2", At = DateTime.UtcNow }
+			], Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+		(await Database.IpEvents.CountDocumentsAsync(FilterDefinition<IpEvent>.Empty, cancellationToken: Ct)).ShouldBe(2);
+	}
+
+	[Theory]
+	[InlineData("", 10_000)]
+	[InlineData("&socketTimeoutMS=45000", 45_000)]
+	[InlineData("&sockettimeoutms=0", 0)]
+	public void AnUnansweredQueryIsBoundedUnlessTheConnectionStringSaysOtherwise(string option, int expectedMilliseconds)
+	{
+		var client = Start("a", connectionString: _connectionString + option).Get<IMongoClient>();
+
+		client.Settings.SocketTimeout.ShouldBe(TimeSpan.FromMilliseconds(expectedMilliseconds));
+	}
+
+	private Instance Start(string name, TimeSpan? ttl = null, TimeSpan? renew = null, bool protectSecrets = false,
+		string? connectionString = null, Action<IServiceCollection>? configure = null)
+	{
+		var instance = new Instance(name, connectionString ?? _connectionString, _log, _zone, ttl, renew, protectSecrets, configure);
 		_instances.Add(instance);
 		return instance;
 	}
@@ -249,11 +307,26 @@ public sealed class MultiInstanceTests(MongoFixture mongo) : IClassFixture<Mongo
 		}
 	}
 
+	/// <summary>Cancelled while it stores the history, as when the lease is lost at that moment.</summary>
+	private sealed class InterruptedEvents(IIpEventRepository inner, Func<bool> interrupted) : IIpEventRepository
+	{
+		public Task AppendManyAsync(IReadOnlyCollection<IpEvent> events, CancellationToken ct = default)
+		{
+			return interrupted() ? Task.FromCanceled(new CancellationToken(true)) : inner.AppendManyAsync(events, ct);
+		}
+
+		public Task<Page<IpEvent>> QueryAsync(IpEventQuery query, CancellationToken ct = default)
+		{
+			return inner.QueryAsync(query, ct);
+		}
+	}
+
 	private sealed class Instance : IAsyncDisposable
 	{
 		private readonly ServiceProvider _services;
 
-		public Instance(string name, string connectionString, ActivityLog log, FakeZone zone, TimeSpan? ttl, TimeSpan? renew, bool protectSecrets)
+		public Instance(string name, string connectionString, ActivityLog log, FakeZone zone, TimeSpan? ttl, TimeSpan? renew, bool protectSecrets,
+			Action<IServiceCollection>? configure)
 		{
 			Pve = new FakePve(name, log, Guests);
 			Dns = new FakeTechnitium(name, log, zone);
@@ -279,6 +352,7 @@ public sealed class MultiInstanceTests(MongoFixture mongo) : IClassFixture<Mongo
 				RenewInterval = renew ?? TimeSpan.FromSeconds(10),
 				PollInterval = TimeSpan.FromMilliseconds(100)
 			});
+			configure?.Invoke(services);
 			_services = services.BuildServiceProvider();
 		}
 

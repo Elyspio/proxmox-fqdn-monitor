@@ -15,6 +15,9 @@ namespace ProxmoxIpMonitor.Adapters.MongoDB.Injections;
 
 public static class DbModule
 {
+	/// <summary>Used unless the connection string gives its own <c>socketTimeoutMS</c>.</summary>
+	private static readonly TimeSpan SocketTimeout = TimeSpan.FromSeconds(10);
+
 	public static IServiceCollection AddPersistence(this IServiceCollection services, IConfiguration config)
 	{
 		MongoMappings.Register();
@@ -28,6 +31,9 @@ public static class DbModule
 		services.AddSingleton<IMongoClient>(_ =>
 		{
 			var settings = MongoClientSettings.FromConnectionString(connectionString);
+			// A primary whose machine died never answers nor closes its connections: without a limit, a query
+			// hangs for minutes. No query of this application comes close to it.
+			if (!connectionString.Contains("socketTimeoutMS=", StringComparison.OrdinalIgnoreCase)) settings.SocketTimeout = SocketTimeout;
 			// No command text: node and settings writes carry the protected tokens, and the key ring its wrapped keys.
 			settings.ClusterConfigurator = cluster => cluster.Subscribe(new MongoDbActivityEventSubscriber(new MongoInstrumentationOptions { CaptureCommandText = false }));
 			return new MongoClient(settings);

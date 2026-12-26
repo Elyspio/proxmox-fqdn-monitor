@@ -1,4 +1,6 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using MongoDB.Bson;
+using MongoDB.Driver;
 using ProxmoxIpMonitor.Abstractions.Interfaces;
 using ProxmoxIpMonitor.Adapters.MongoDB.Coordination;
 using ProxmoxIpMonitor.Adapters.MongoDB.Mongo;
@@ -10,11 +12,13 @@ namespace ProxmoxIpMonitor.Adapters.Tests;
 /// <summary>Leases against a real MongoDB: each lock object stands for one instance of the application.</summary>
 public sealed class MongoDistributedLockTests(MongoFixture mongo) : IClassFixture<MongoFixture>
 {
-	private readonly MongoContext _context = MongoFixture.Open(mongo.NewDatabase());
+	private readonly string _connectionString = mongo.NewDatabase();
 
-	private MongoDistributedLock Instance(TimeSpan? ttl = null, TimeSpan? renew = null)
+	private MongoContext Context => field ??= MongoFixture.Open(_connectionString);
+
+	private MongoDistributedLock Instance(TimeSpan? ttl = null, TimeSpan? renew = null, MongoContext? through = null)
 	{
-		return new MongoDistributedLock(_context, NullLogger<MongoDistributedLock>.Instance)
+		return new MongoDistributedLock(through ?? Context, NullLogger<MongoDistributedLock>.Instance)
 		{
 			Ttl = ttl ?? TimeSpan.FromSeconds(30),
 			RenewInterval = renew ?? TimeSpan.FromSeconds(10),
@@ -78,7 +82,7 @@ public sealed class MongoDistributedLockTests(MongoFixture mongo) : IClassFixtur
 		var ct = TestContext.Current.CancellationToken;
 		await using var held = (await Instance(renew: TimeSpan.FromMilliseconds(100)).TryAcquireAsync("a", TimeSpan.Zero, ct)).ShouldNotBeNull();
 
-		await MongoFixture.StealAsync(_context, "a", ct);
+		await MongoFixture.StealAsync(Context, "a", ct);
 
 		await Task.Delay(TimeSpan.FromSeconds(5), held.Lost).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
 		held.Lost.IsCancellationRequested.ShouldBeTrue();
@@ -92,7 +96,7 @@ public sealed class MongoDistributedLockTests(MongoFixture mongo) : IClassFixtur
 		await using var held = (await Instance(renew: TimeSpan.FromMinutes(10)).TryAcquireAsync("a", TimeSpan.Zero, ct)).ShouldNotBeNull();
 		await held.ConfirmAsync(ct);
 
-		await MongoFixture.StealAsync(_context, "a", ct);
+		await MongoFixture.StealAsync(Context, "a", ct);
 
 		await Should.ThrowAsync<OperationCanceledException>(() => held.ConfirmAsync(ct));
 		held.Lost.IsCancellationRequested.ShouldBeTrue();
@@ -103,7 +107,7 @@ public sealed class MongoDistributedLockTests(MongoFixture mongo) : IClassFixtur
 	{
 		var ct = TestContext.Current.CancellationToken;
 		var held = (await Instance().TryAcquireAsync("a", TimeSpan.Zero, ct)).ShouldNotBeNull();
-		await MongoFixture.StealAsync(_context, "a", ct);
+		await MongoFixture.StealAsync(Context, "a", ct);
 
 		await held.DisposeAsync();
 
@@ -111,9 +115,75 @@ public sealed class MongoDistributedLockTests(MongoFixture mongo) : IClassFixtur
 	}
 
 	[Fact]
+	public async Task AClaimThatNeverGetsAnAnswerIsRetried()
+	{
+		var ct = TestContext.Current.CancellationToken;
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var standby = Instance(renew: TimeSpan.FromMilliseconds(500), through: MongoFixture.Open(connectionString));
+		await (await standby.TryAcquireAsync("a", TimeSpan.Zero, ct)).ShouldNotBeNull().DisposeAsync();
+
+		// The primary vanished without closing anything; another one answers new connections.
+		proxy.FreezeOpenConnections();
+
+		await using var lease = (await standby.TryAcquireAsync("a", TimeSpan.FromSeconds(20), ct).WaitAsync(TimeSpan.FromSeconds(10), ct)).ShouldNotBeNull();
+	}
+
+	[Fact]
+	public async Task AClaimWhoseReplyWasLostIsRecognisedByTheNextAttempt()
+	{
+		var ct = TestContext.Current.CancellationToken;
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var instance = Instance(renew: TimeSpan.FromSeconds(1), through: MongoFixture.Open(connectionString));
+		await ExpiredAsync("a", ct);
+		proxy.LoseTheNextReplyTo("update");
+
+		// Well below the 30 s TTL: the instance must not wait for its own claim to expire.
+		await using var lease = (await instance.TryAcquireAsync("a", TimeSpan.FromSeconds(20), ct).WaitAsync(TimeSpan.FromSeconds(10), ct)).ShouldNotBeNull();
+
+		await lease.ConfirmAsync(ct);
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public async Task AnAbandonedClaimDoesNotKeepTheLock(bool cancelled)
+	{
+		var ct = TestContext.Current.CancellationToken;
+		var (proxy, connectionString) = MongoFixture.Through(_connectionString);
+		await using var _ = proxy;
+		var instance = Instance(renew: TimeSpan.FromSeconds(cancelled ? 10 : 1), through: MongoFixture.Open(connectionString));
+		await ExpiredAsync("a", ct);
+		proxy.LoseTheNextReplyTo("update");
+		using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+		// MongoDB grants the lock, but the caller leaves before it learns it: cancelled, or out of patience.
+		var claim = instance.TryAcquireAsync("a", TimeSpan.Zero, caller.Token);
+		while (await Context.Locks.Find(new BsonDocument { { "_id", "a" }, { "owner", "dead" } }).AnyAsync(ct)) await Task.Delay(20, ct);
+		if (cancelled)
+		{
+			await caller.CancelAsync();
+			await Should.ThrowAsync<OperationCanceledException>(() => claim);
+		}
+		else
+		{
+			(await claim.WaitAsync(TimeSpan.FromSeconds(10), ct)).ShouldBeNull();
+		}
+
+		await using var next = (await Instance().TryAcquireAsync("a", TimeSpan.Zero, ct)).ShouldNotBeNull();
+	}
+
+	private Task ExpiredAsync(string name, CancellationToken ct)
+	{
+		return Context.Locks.InsertOneAsync(
+			new BsonDocument { { "_id", name }, { "owner", "dead" }, { "expiresAt", DateTime.UtcNow.AddMinutes(-1) } }, cancellationToken: ct);
+	}
+
+	[Fact]
 	public void TheDefaultsLetAnotherInstanceTakeOverWithinAMinute()
 	{
-		var defaults = new MongoDistributedLock(_context, NullLogger<MongoDistributedLock>.Instance);
+		var defaults = new MongoDistributedLock(Context, NullLogger<MongoDistributedLock>.Instance);
 
 		(defaults.Ttl + defaults.PollInterval).ShouldBeLessThan(TimeSpan.FromSeconds(45));
 		defaults.RenewInterval.ShouldBeLessThan(defaults.Ttl / 2);

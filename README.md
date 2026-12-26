@@ -60,7 +60,7 @@ configuration:
 
 | Key | Purpose |
 | --- | --- |
-| `ConnectionStrings:MongoDB` | Database connection string |
+| `ConnectionStrings:MongoDB` | Database connection string. `socketTimeoutMS` defaults to 10 s here, so a dead primary cannot hang a query |
 | `Auth:Authority` | Realm issuer, e.g. `https://auth.elyspio.fr/realms/internal` |
 | `Auth:Audience` | Keycloak client id |
 | `Auth:AdminRole` | Realm role required on every route (default `proxmox-ip-monitor-admin`) |

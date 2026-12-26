@@ -40,41 +40,58 @@ public sealed class MongoDistributedLock(MongoContext context, ILogger<MongoDist
 		var local = _local.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
 		if (!await local.WaitAsync(wait, ct)) return null;
 
+		var owner = $"{Environment.MachineName}/{Guid.NewGuid():N}";
+		// True from the moment a claim is sent until its answer: MongoDB may have granted it meanwhile.
+		var unanswered = false;
+		var acquired = false;
 		try
 		{
-			var owner = $"{Environment.MachineName}/{Guid.NewGuid():N}";
 			while (true)
 			{
 				var claimedAt = Stopwatch.GetTimestamp();
-				if (await TryClaimAsync(name, owner, ct))
-					return new Lease(this, name, owner, local, claimedAt);
+				// A primary that vanished with its machine never answers nor closes the connection. Without
+				// a limit, the takeover would wait for the operating system to give up on it.
+				using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+				attempt.CancelAfter(RenewInterval);
+				try
+				{
+					unanswered = true;
+					acquired = await TryClaimAsync(name, owner, attempt.Token);
+					unanswered = false;
+					if (acquired) return new Lease(this, name, owner, local, claimedAt);
+				}
+				catch (Exception e) when (attempt.IsCancellationRequested && !ct.IsCancellationRequested)
+				{
+					logger.LogWarning(e, "MongoDB did not answer the claim of lock {Lock}; trying again", name);
+				}
 
 				var remaining = wait == Timeout.InfiniteTimeSpan ? PollInterval : wait - Stopwatch.GetElapsedTime(started);
-				if (remaining <= TimeSpan.Zero)
-				{
-					local.Release();
-					return null;
-				}
+				if (remaining <= TimeSpan.Zero) return null;
 
 				await Task.Delay(remaining < PollInterval ? remaining : PollInterval, ct);
 			}
 		}
-		catch
+		finally
 		{
-			local.Release();
-			throw;
+			if (!acquired)
+			{
+				if (unanswered) await TryReleaseAsync(name, owner);
+				local.Release();
+			}
 		}
 	}
 
 	/// <summary>
 	///     Takes over an expired document, or creates a missing one. MongoDB refuses <c>$expr</c> in an
 	///     upsert filter, hence two steps: the creation filters on a fresh owner that no live document
-	///     carries, so it collides on <c>_id</c> whenever the lock is held elsewhere.
+	///     carries, so it collides on <c>_id</c> whenever the lock is held elsewhere. A claim that was granted
+	///     but whose answer was lost is recognised by its owner.
 	/// </summary>
 	private async Task<bool> TryClaimAsync(string name, string owner, CancellationToken ct)
 	{
 		// The standby instance polls all day long: a plain read keeps that free of failed writes.
-		if (await _locks.Find(Expiry(name, "$gte")).AnyAsync(ct)) return false;
+		var heldElsewhere = Expiry(name, "$gte").Add("owner", new BsonDocument("$ne", owner));
+		if (await _locks.Find(heldElsewhere).AnyAsync(ct)) return false;
 
 		if ((await _locks.UpdateOneAsync(Expiry(name, "$lt"), Extend(owner), cancellationToken: ct)).MatchedCount == 1)
 			return true;
@@ -96,10 +113,18 @@ public sealed class MongoDistributedLock(MongoContext context, ILogger<MongoDist
 		return result.MatchedCount == 1;
 	}
 
-	private async Task ReleaseAsync(string name, string owner)
+	/// <summary>Best effort: a lock that could not be released expires on its own after the TTL.</summary>
+	private async Task TryReleaseAsync(string name, string owner)
 	{
-		using var timeout = new CancellationTokenSource(ReleaseTimeout);
-		await _locks.DeleteOneAsync(Owned(name, owner), timeout.Token);
+		try
+		{
+			using var timeout = new CancellationTokenSource(ReleaseTimeout);
+			await _locks.DeleteOneAsync(Owned(name, owner), timeout.Token);
+		}
+		catch (Exception e)
+		{
+			logger.LogWarning(e, "Could not release lock {Lock}", name);
+		}
 	}
 
 	private static BsonDocument Owned(string name, string owner)
@@ -177,20 +202,9 @@ public sealed class MongoDistributedLock(MongoContext context, ILogger<MongoDist
 			if (Interlocked.Exchange(ref _released, 1) == 1) return;
 			await _disposed.CancelAsync();
 			await _renewal;
-			try
-			{
-				if (!_lost.IsCancellationRequested) await _locks.ReleaseAsync(_name, _owner);
-			}
-			catch (Exception e)
-			{
-				// Expires on its own after the TTL.
-				_locks.Logger.LogWarning(e, "Could not release lock {Lock}", _name);
-			}
-			finally
-			{
-				// The token sources stay undisposed: callers may still read Lost after disposal.
-				_local.Release();
-			}
+			if (!_lost.IsCancellationRequested) await _locks.TryReleaseAsync(_name, _owner);
+			// The token sources stay undisposed: callers may still read Lost after disposal.
+			_local.Release();
 		}
 
 		/// <summary>

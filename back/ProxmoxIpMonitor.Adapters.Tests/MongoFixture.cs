@@ -6,10 +6,13 @@ using Xunit;
 
 namespace ProxmoxIpMonitor.Adapters.Tests;
 
-/// <summary>One real MongoDB for the tests about several instances; each test uses its own database.</summary>
+/// <summary>
+///     One real MongoDB for the tests about several instances; each test uses its own database.
+///     A replica set, as in production: a standalone server does not support retryable writes.
+/// </summary>
 public sealed class MongoFixture : IAsyncLifetime
 {
-	private readonly MongoDbContainer _container = new MongoDbBuilder("mongo:8.0.4").Build();
+	private readonly MongoDbContainer _container = new MongoDbBuilder("mongo:8.0.4").WithReplicaSet().Build();
 
 	public async ValueTask InitializeAsync()
 	{
@@ -30,6 +33,16 @@ public sealed class MongoFixture : IAsyncLifetime
 			DatabaseName = $"test-{Guid.NewGuid():N}",
 			AuthenticationSource = "admin"
 		}.ToString();
+	}
+
+	/// <summary>A proxy in front of MongoDB, and <paramref name="connectionString" /> rewritten to go through it.</summary>
+	public static (FlakyTcpProxy Proxy, string ConnectionString) Through(string connectionString)
+	{
+		var url = new MongoUrlBuilder(connectionString);
+		var proxy = new FlakyTcpProxy(url.Server.Host, url.Server.Port);
+		url.Server = new MongoServerAddress("127.0.0.1", proxy.Port);
+		url.DirectConnection = true;
+		return (proxy, url.ToString());
 	}
 
 	public static MongoContext Open(string connectionString)

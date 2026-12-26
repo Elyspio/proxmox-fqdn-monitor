@@ -116,9 +116,11 @@ public sealed class Collector(
 			TimeSpan.FromMinutes(Math.Max(1, settings.RetentionMinutes)),
 			DateTime.UtcNow);
 
+		// History first: once the snapshot is stored, the next cycle sees no change and could not derive
+		// these events again. Interrupted in between, the cycle repeats an event instead of losing it.
+		await ipEvents.AppendManyAsync(diff.Events, ct);
 		await hosts.UpsertManyAsync(diff.Upserts, ct);
 		await hosts.DeleteManyAsync([..diff.Deletions, ..orphaned], ct);
-		await ipEvents.AppendManyAsync(diff.Events, ct);
 
 		foreach (var run in runs) await collectionRuns.AppendAsync(run, ct);
 
