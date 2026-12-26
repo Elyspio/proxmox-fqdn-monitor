@@ -8,8 +8,8 @@ public static class CoreModule
 {
 	public static IServiceCollection AddCore(this IServiceCollection services)
 	{
-		// Singleton on purpose: the collector owns the only write path to the snapshot and the
-		// DNS zone, and its serialising semaphore only means anything if there is one instance.
+		// The collector owns the only write path to the snapshot and the DNS zone. IDistributedLock
+		// keeps that true across instances: any of them may be asked to collect, one at a time does.
 		services.AddSingleton<ICollector, Collector>();
 		services.AddHostedService<CollectorHostedService>();
 

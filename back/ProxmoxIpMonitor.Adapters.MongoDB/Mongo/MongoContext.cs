@@ -21,5 +21,7 @@ public sealed class MongoContext(IMongoDatabase database)
 
 	public IMongoCollection<DnsPush> DnsPushes => Database.GetCollection<DnsPush>("dnsPushes");
 
+	public IMongoCollection<BsonDocument> Locks => Database.GetCollection<BsonDocument>("locks");
+
 	public IMongoCollection<BsonDocument> DataProtectionKeys => Database.GetCollection<BsonDocument>("dataProtectionKeys");
 }

@@ -244,4 +244,42 @@ public class TechnitiumDnsProviderTests
 		handler.Requests.ShouldBeEmpty();
 		push.Errors.ShouldHaveSingleItem();
 	}
+
+	[Theory]
+	[InlineData("records/get")]
+	[InlineData("records/add")]
+	[InlineData("records/delete")]
+	public async Task ACancelledPassThrowsInsteadOfGoingOn(string cancelledDuring)
+	{
+		// The caller cancels when another instance may own the zone: reporting a failed record and
+		// moving on to the next one would keep writing beside it.
+		using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+		var zone = ZoneJson(("old-01.elylan", "10.0.10.8", 300, Marker), ("old-02.elylan", "10.0.10.9", 300, Marker));
+		var handler = new FakeHttpMessageHandler((request, _) =>
+		{
+			if (request.RequestUri!.AbsolutePath.EndsWith(cancelledDuring, StringComparison.Ordinal))
+			{
+				cancelled.Cancel();
+				cancelled.Token.ThrowIfCancellationRequested();
+			}
+
+			return FakeHttpMessageHandler.Json(request.Method == HttpMethod.Get ? zone : """{"status":"ok"}""");
+		});
+		var provider = new TechnitiumDnsProvider(new FakeHttpClientFactory(handler), new PassthroughProtector(), NullLogger<TechnitiumDnsProvider>.Instance);
+
+		await Should.ThrowAsync<OperationCanceledException>(() => provider.ReconcileAsync(
+			Settings(), [new DesiredRecord("web-01", "10.0.10.5"), new DesiredRecord("web-02", "10.0.10.6")], false, cancelled.Token));
+
+		handler.Requests.Count(request => request.Path.EndsWith(cancelledDuring, StringComparison.Ordinal)).ShouldBe(1);
+	}
+
+	[Fact]
+	public async Task ACancelledInspectionThrowsInsteadOfReportingAnError()
+	{
+		using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+		await cancelled.CancelAsync();
+		var (provider, _) = Build(ZoneJson());
+
+		await Should.ThrowAsync<OperationCanceledException>(() => provider.InspectAsync(Settings(), [], cancelled.Token));
+	}
 }

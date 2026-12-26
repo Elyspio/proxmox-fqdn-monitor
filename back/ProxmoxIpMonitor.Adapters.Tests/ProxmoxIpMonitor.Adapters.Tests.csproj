@@ -3,6 +3,7 @@
 	<ItemGroup>
 		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0"/>
 		<PackageReference Include="Shouldly" Version="4.3.0"/>
+		<PackageReference Include="Testcontainers.MongoDb" Version="4.17.0"/>
 		<PackageReference Include="xunit.v3" Version="4.0.3"/>
 		<PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
 			<PrivateAssets>all</PrivateAssets>
@@ -15,6 +16,7 @@
 		<ProjectReference Include="..\ProxmoxIpMonitor.Adapters.Proxmox\ProxmoxIpMonitor.Adapters.Proxmox.csproj"/>
 		<ProjectReference Include="..\ProxmoxIpMonitor.Adapters.Dns\ProxmoxIpMonitor.Adapters.Dns.csproj"/>
 		<ProjectReference Include="..\ProxmoxIpMonitor.Adapters.MongoDB\ProxmoxIpMonitor.Adapters.MongoDB.csproj"/>
+		<ProjectReference Include="..\ProxmoxIpMonitor.Core\ProxmoxIpMonitor.Core.csproj"/>
 	</ItemGroup>
 
 	<PropertyGroup>
